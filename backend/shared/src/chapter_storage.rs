@@ -42,15 +42,18 @@ pub struct ChapterStorage {
 pub struct PosterIndex {
     dir: PathBuf,
     files: HashSet<String>,
+    failed: bool,
 }
 
 impl PosterIndex {
     /// Returns the local poster path for a manga when the indexed directory contains it.
     pub fn path_for(&self, manga_id: &MangaId) -> Option<PathBuf> {
         let file_name = ChapterStorage::poster_file_name(manga_id);
-        self.files
-            .contains(&file_name)
-            .then(|| self.dir.join(file_name))
+        let path = self.dir.join(file_name.clone());
+        if self.failed {
+            return path.exists().then_some(path);
+        }
+        self.files.contains(&file_name).then_some(path)
     }
 }
 
@@ -59,19 +62,28 @@ pub struct StoredChapterIndex {
     downloads: PathBuf,
     tmpfs: Option<PathBuf>,
     files: HashSet<PathBuf>,
+    failed_dirs: Vec<PathBuf>,
 }
 
 impl StoredChapterIndex {
+    fn contains(&self, path: &Path) -> bool {
+        self.files.contains(path)
+            || self
+                .failed_dirs
+                .iter()
+                .any(|dir| path.starts_with(dir) && path.exists())
+    }
+
     /// Returns the stored chapter path using the same precedence as `get_stored_chapter`.
     pub fn path_for(&self, chapter_id: &ChapterId, use_ram: bool) -> Option<PathBuf> {
         stored_chapter_candidates(&self.downloads, self.tmpfs.as_deref(), chapter_id, use_ram)
-            .find(|path| self.files.contains(path))
+            .find(|path| self.contains(path))
     }
 
     pub fn path_for_ram(&self, chapter_id: &ChapterId) -> Option<PathBuf> {
         self.tmpfs.as_ref()?;
         stored_chapter_candidates(&self.downloads, self.tmpfs.as_deref(), chapter_id, true)
-            .find(|path| self.files.contains(path))
+            .find(|path| self.contains(path))
     }
 }
 
@@ -613,21 +625,16 @@ impl ChapterStorage {
         }
         let generation = self.poster_index_generation.load(Ordering::Acquire);
         let dir = self.poster_dir();
-        let Some(files) = read_directory_file_names(&dir).await else {
-            return (
-                Arc::new(PosterIndex {
-                    dir,
-                    files: HashSet::new(),
-                }),
-                false,
-            );
+        let (files, failed) = match read_directory_file_names(&dir).await {
+            Some(files) => (files, false),
+            None => (HashSet::new(), true),
         };
-        let index = Arc::new(PosterIndex { dir, files });
+        let index = Arc::new(PosterIndex { dir, files, failed });
         let mut cache = self
             .poster_index_cache
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let valid = self.poster_index_generation.load(Ordering::Acquire) == generation;
+        let valid = !failed && self.poster_index_generation.load(Ordering::Acquire) == generation;
         if valid {
             *cache = Some(Arc::clone(&index));
         }
@@ -808,15 +815,18 @@ impl ChapterStorage {
         let downloads = self.downloads_folder();
         let tmpfs = self.ram_enabled.then(|| self.tmpfs_path());
         let mut files = HashSet::new();
+        let mut failed_dirs = Vec::new();
         for dir in std::iter::once(&downloads).chain(tmpfs.iter()) {
-            if let Some(names) = read_directory_file_names(dir).await {
-                files.extend(names.into_iter().map(|name| dir.join(name)));
+            match read_directory_file_names(dir).await {
+                Some(names) => files.extend(names.into_iter().map(|name| dir.join(name))),
+                None => failed_dirs.push(dir.clone()),
             }
         }
         StoredChapterIndex {
             downloads,
             tmpfs,
             files,
+            failed_dirs,
         }
     }
 
