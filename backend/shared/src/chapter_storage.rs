@@ -95,14 +95,14 @@ fn stored_chapter_candidates(
     candidates.into_iter()
 }
 
-async fn read_directory_file_names(dir: &Path) -> HashSet<String> {
+async fn read_directory_file_names(dir: &Path) -> Option<HashSet<String>> {
     let mut files = HashSet::new();
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return files,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(files),
         Err(err) => {
             log::warn!("failed to read directory index {}: {err}", dir.display());
-            return files;
+            return None;
         }
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
@@ -110,7 +110,7 @@ async fn read_directory_file_names(dir: &Path) -> HashSet<String> {
             files.insert(name);
         }
     }
-    files
+    Some(files)
 }
 
 impl Clone for ChapterStorage {
@@ -541,7 +541,11 @@ impl ChapterStorage {
         // Perform the deletion
         tokio::fs::remove_file(&file_path).await?;
 
-        if file_path.starts_with(self.poster_dir()) {
+        let poster_dir = std::fs::canonicalize(self.poster_dir());
+        let canonical = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+        if file_path.starts_with(self.poster_dir())
+            || poster_dir.is_ok_and(|dir| canonical.starts_with(dir))
+        {
             self.invalidate_poster_index();
         }
 
@@ -594,7 +598,12 @@ impl ChapterStorage {
         }
         let generation = self.poster_index_generation.load(Ordering::Acquire);
         let dir = self.poster_dir();
-        let files = read_directory_file_names(&dir).await;
+        let Some(files) = read_directory_file_names(&dir).await else {
+            return Arc::new(PosterIndex {
+                dir,
+                files: HashSet::new(),
+            });
+        };
         let index = Arc::new(PosterIndex { dir, files });
         let mut cache = self
             .poster_index_cache
@@ -773,8 +782,8 @@ impl ChapterStorage {
         let tmpfs = self.ram_enabled.then(|| self.tmpfs_path());
         let mut files = HashSet::new();
         for dir in std::iter::once(&downloads).chain(tmpfs.iter()) {
-            for name in read_directory_file_names(dir).await {
-                files.insert(dir.join(name));
+            if let Some(names) = read_directory_file_names(dir).await {
+                files.extend(names.into_iter().map(|name| dir.join(name)));
             }
         }
         StoredChapterIndex {

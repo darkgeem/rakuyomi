@@ -1010,13 +1010,15 @@ fn spawn_tracking_sync_after_local_update(
     settings_path: std::path::PathBuf,
     manga_id: MangaId,
 ) {
-    let key = format!("{}:{}", manga_id.source_id().value(), manga_id.value());
+    let source_id = manga_id.source_id().value();
+    let key = format!("{}:{source_id}:{}", source_id.len(), manga_id.value());
     spawn_coalesced(key, Duration::from_millis(500), move || {
         let database = database.clone();
         let settings = settings.clone();
         let settings_path = settings_path.clone();
         let manga_id = manga_id.clone();
         async move {
+            let manga_id = manga_id.clone();
             let mut snapshot = settings.lock().await.clone();
             if !snapshot.tracking_auto_sync {
                 return;
@@ -1038,24 +1040,44 @@ where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let state = &TRACKING_SYNC_STATE;
-    let mut map = state.lock().unwrap();
+    let mut map = TRACKING_SYNC_STATE.lock().unwrap();
     if map.insert(key.clone(), true).is_some() {
         return;
     }
     map.insert(key.clone(), false);
+    drop(map);
     tokio::spawn(async move {
+        let mut cleanup = Cleanup { key, armed: true };
         loop {
             tokio::time::sleep(debounce).await;
-            state.lock().unwrap().insert(key.clone(), false);
+            TRACKING_SYNC_STATE
+                .lock()
+                .unwrap()
+                .insert(cleanup.key.clone(), false);
             run().await;
-            let mut map = state.lock().unwrap();
-            if !map.remove(&key).unwrap() {
+            let mut map = TRACKING_SYNC_STATE.lock().unwrap();
+            if !map.remove(&cleanup.key).unwrap_or(false) {
+                cleanup.armed = false;
                 return;
             }
-            map.insert(key.clone(), false);
+            map.insert(cleanup.key.clone(), false);
         }
     });
+}
+
+struct Cleanup {
+    key: String,
+    armed: bool,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut map) = TRACKING_SYNC_STATE.lock() {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 type CancelTokenStore =
@@ -1122,6 +1144,7 @@ async fn tracking_sync_worker_coalesces_and_reruns_sequentially() {
     use tokio::sync::mpsc;
 
     let key = "test:coalesce".to_string();
+    TRACKING_SYNC_STATE.lock().unwrap().remove(&key);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut runs = 0;
     let run = move || {
