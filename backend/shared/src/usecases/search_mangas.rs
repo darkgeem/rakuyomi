@@ -16,6 +16,7 @@ use unicode_normalization::UnicodeNormalization;
 const CONCURRENT_SEARCH_REQUESTS: usize = 5;
 const CONCURRENT_POSTER_DOWNLOADS: usize = 4;
 const POSTER_DOWNLOAD_TIMEOUT_SECS: u64 = 10;
+const POSTER_PHASE_BUDGET_SECS: u64 = 15;
 
 type SourceResult = (
     SourceInformation,
@@ -141,21 +142,26 @@ pub async fn search_mangas(
                 })
             })
             .collect();
-        stream::iter(poster_items)
-            .for_each_concurrent(CONCURRENT_POSTER_DOWNLOADS, |(source, id, url)| {
-                let chapter_storage = chapter_storage.clone();
-                let token = cancellation_token.clone();
-                async move {
-                    let _ = timeout(
-                        Duration::from_secs(POSTER_DOWNLOAD_TIMEOUT_SECS),
-                        chapter_storage.cached_poster(&token, &id, || {
-                            source.get_image_request(url.clone(), None)
-                        }),
-                    )
-                    .await;
-                }
-            })
-            .await;
+        let _ = timeout(
+            Duration::from_secs(POSTER_PHASE_BUDGET_SECS),
+            stream::iter(poster_items).for_each_concurrent(
+                CONCURRENT_POSTER_DOWNLOADS,
+                |(source, id, url)| {
+                    let chapter_storage = chapter_storage.clone();
+                    let token = cancellation_token.clone();
+                    async move {
+                        let _ = timeout(
+                            Duration::from_secs(POSTER_DOWNLOAD_TIMEOUT_SECS),
+                            chapter_storage.cached_poster(&token, &id, || {
+                                source.get_image_request(url.clone(), None)
+                            }),
+                        )
+                        .await;
+                    }
+                },
+            ),
+        )
+        .await;
     }
 
     let mut errors: Vec<SearchError> = vec![];

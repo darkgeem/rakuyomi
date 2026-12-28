@@ -42,6 +42,10 @@ impl Clone for Database {
 }
 
 const BIND_LIMIT: usize = 32766;
+const RUNTIME_INDEXES: [&str; 2] = [
+    "CREATE INDEX IF NOT EXISTS idx_notifications_is_read_created_at ON notifications (is_read, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_last_check_update_next_ts_arima ON last_check_update (next_ts_arima, source_id, manga_id)",
+];
 
 /// The write that marks a sibling's chapters read when the origin has the same
 /// chapter number marked read.
@@ -146,12 +150,20 @@ impl Database {
             .acquire_timeout(std::time::Duration::from_secs(5))
     }
 
+    async fn migrate(pool: &Pool<Sqlite>) -> Result<()> {
+        sqlx::migrate!().run(pool).await?;
+        for statement in RUNTIME_INDEXES {
+            sqlx::query(statement).execute(pool).await?;
+        }
+        Ok(())
+    }
+
     pub async fn new(filename: &Path) -> Result<Self> {
         let pool = Self::pool_options()
             .connect_with(Self::connect_options(filename))
             .await?;
 
-        sqlx::migrate!().run(&pool).await?;
+        Self::migrate(&pool).await?;
 
         Ok(Self {
             pool: Arc::new(RwLock::new(pool)),
@@ -190,7 +202,7 @@ impl Database {
             let new_pool = Self::pool_options()
                 .connect_with(Self::connect_options(&self.filename))
                 .await?;
-            if let Err(e) = sqlx::migrate!().run(&new_pool).await {
+            if let Err(e) = Self::migrate(&new_pool).await {
                 new_pool.close().await;
                 return Err(e.into());
             }

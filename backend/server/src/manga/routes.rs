@@ -1046,8 +1046,9 @@ where
     }
     map.insert(key.clone(), false);
     drop(map);
+    let cleanup = Cleanup { key, armed: true };
     tokio::spawn(async move {
-        let mut cleanup = Cleanup { key, armed: true };
+        let mut cleanup = cleanup;
         loop {
             tokio::time::sleep(debounce).await;
             TRACKING_SYNC_STATE
