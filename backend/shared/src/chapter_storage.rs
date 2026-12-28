@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{Cursor, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,12 +34,14 @@ pub struct ChapterStorage {
     storage_size_limit: Arc<AtomicU64>,
     cached_storage_size: Arc<AtomicU64>,
     persist_lock: Arc<tokio::sync::Mutex<()>>,
+    poster_index_cache: Arc<RwLock<Option<Arc<PosterIndex>>>>,
+    poster_index_generation: Arc<AtomicU64>,
 }
 
 /// Snapshot of the poster directory contents keyed by poster filename.
 pub struct PosterIndex {
     dir: PathBuf,
-    files: std::collections::HashSet<String>,
+    files: HashSet<String>,
 }
 
 impl PosterIndex {
@@ -51,6 +54,65 @@ impl PosterIndex {
     }
 }
 
+/// Snapshot of the stored chapter files in persistent and optional tmpfs storage.
+pub struct StoredChapterIndex {
+    downloads: PathBuf,
+    tmpfs: Option<PathBuf>,
+    files: HashSet<PathBuf>,
+}
+
+impl StoredChapterIndex {
+    /// Returns the stored chapter path using the same precedence as `get_stored_chapter`.
+    pub fn path_for(&self, chapter_id: &ChapterId, use_ram: bool) -> Option<PathBuf> {
+        stored_chapter_candidates(&self.downloads, self.tmpfs.as_deref(), chapter_id, use_ram)
+            .find(|path| self.files.contains(path))
+    }
+
+    pub fn path_for_ram(&self, chapter_id: &ChapterId) -> Option<PathBuf> {
+        self.tmpfs.as_ref()?;
+        stored_chapter_candidates(&self.downloads, self.tmpfs.as_deref(), chapter_id, true)
+            .find(|path| self.files.contains(path))
+    }
+}
+
+fn stored_chapter_candidates(
+    downloads: &Path,
+    tmpfs: Option<&Path>,
+    chapter_id: &ChapterId,
+    use_ram: bool,
+) -> std::vec::IntoIter<PathBuf> {
+    let Some(dir) = (if use_ram { tmpfs } else { Some(downloads) }) else {
+        return Vec::new().into_iter();
+    };
+    let mut candidates = [false, true]
+        .map(|novel| dir.join(ChapterStorage::chapter_file_name(chapter_id, novel)))
+        .to_vec();
+    if !use_ram {
+        candidates.extend([false, true].map(|novel| {
+            downloads.join(ChapterStorage::legacy_chapter_file_name(chapter_id, novel))
+        }));
+    }
+    candidates.into_iter()
+}
+
+async fn read_directory_file_names(dir: &Path) -> HashSet<String> {
+    let mut files = HashSet::new();
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return files,
+        Err(err) => {
+            log::warn!("failed to read directory index {}: {err}", dir.display());
+            return files;
+        }
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if let Ok(name) = entry.file_name().into_string() {
+            files.insert(name);
+        }
+    }
+    files
+}
+
 impl Clone for ChapterStorage {
     fn clone(&self) -> Self {
         Self {
@@ -61,6 +123,8 @@ impl Clone for ChapterStorage {
             storage_size_limit: Arc::clone(&self.storage_size_limit),
             cached_storage_size: Arc::clone(&self.cached_storage_size),
             persist_lock: Arc::clone(&self.persist_lock),
+            poster_index_cache: Arc::clone(&self.poster_index_cache),
+            poster_index_generation: Arc::clone(&self.poster_index_generation),
         }
     }
 }
@@ -127,6 +191,8 @@ impl ChapterStorage {
             storage_size_limit: Arc::new(AtomicU64::new(storage_size_limit.bytes().max(0) as u64)),
             cached_storage_size: Arc::new(AtomicU64::new(0)),
             persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            poster_index_cache: Arc::new(RwLock::new(None)),
+            poster_index_generation: Arc::new(AtomicU64::new(0)),
         };
         storage.refresh_storage_size();
 
@@ -475,6 +541,10 @@ impl ChapterStorage {
         // Perform the deletion
         tokio::fs::remove_file(&file_path).await?;
 
+        if file_path.starts_with(self.poster_dir()) {
+            self.invalidate_poster_index();
+        }
+
         // Remove the .sdr directory that KOReader creates alongside files
         let _ = tokio::fs::remove_dir_all(sdr_path(&file_path)).await;
 
@@ -500,52 +570,40 @@ impl ChapterStorage {
         )
     }
 
-    fn path_for_poster(&self, manga_id: &MangaId) -> PathBuf {
+    pub(crate) fn path_for_poster(&self, manga_id: &MangaId) -> PathBuf {
         self.poster_dir().join(Self::poster_file_name(manga_id))
     }
 
-    /// Returns the local poster path for a manga, if one exists.
-    pub fn poster_exists(&self, manga_id: &MangaId) -> Option<PathBuf> {
-        let file = self.path_for_poster(manga_id);
-
-        if file.exists() {
-            Some(file)
-        } else {
-            None
-        }
+    fn invalidate_poster_index(&self) {
+        self.poster_index_generation.fetch_add(1, Ordering::AcqRel);
+        *self
+            .poster_index_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
-    /// Scans the poster directory once so listings can resolve covers without
-    /// one filesystem lookup per manga. The returned index fails closed on a
-    /// missing directory and logs other read errors.
-    pub async fn poster_index(&self) -> PosterIndex {
-        let dir = self.poster_dir();
-        let mut files = std::collections::HashSet::new();
-        match tokio::fs::read_dir(&dir).await {
-            Ok(mut entries) => loop {
-                match entries.next_entry().await {
-                    Ok(Some(entry)) => {
-                        if let Ok(name) = entry.file_name().into_string() {
-                            files.insert(name);
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        log::warn!(
-                            "Failed to read poster index entry in {}: {}",
-                            dir.display(),
-                            err
-                        );
-                        break;
-                    }
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                log::warn!("Failed to read poster index in {}: {}", dir.display(), err);
-            }
+    /// Returns the cached poster directory snapshot, scanning it once when missing.
+    pub async fn poster_index(&self) -> Arc<PosterIndex> {
+        if let Some(index) = self
+            .poster_index_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return index;
         }
-        PosterIndex { dir, files }
+        let generation = self.poster_index_generation.load(Ordering::Acquire);
+        let dir = self.poster_dir();
+        let files = read_directory_file_names(&dir).await;
+        let index = Arc::new(PosterIndex { dir, files });
+        let mut cache = self
+            .poster_index_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.poster_index_generation.load(Ordering::Acquire) == generation {
+            *cache = Some(Arc::clone(&index));
+        }
+        index
     }
 
     pub async fn cached_poster<F, Fut>(
@@ -566,9 +624,7 @@ impl ChapterStorage {
             return Ok(file);
         }
 
-        let client = crate::tls::client_builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let client = crate::tls::shared_client(std::time::Duration::from_secs(30), None, None)?;
         let bytes = tokio::select! {
             _ = token.cancelled() => Err(anyhow::anyhow!("cancelled")),
             result = async {
@@ -585,6 +641,8 @@ impl ChapterStorage {
                 .context("spawn_blocking panicked in JPEG conversion")??;
 
         let file_for_write = file.clone();
+        let poster_index_cache = Arc::clone(&self.poster_index_cache);
+        let poster_index_generation = Arc::clone(&self.poster_index_generation);
         tokio::task::spawn_blocking(move || -> Result<()> {
             use std::io::Write as _;
 
@@ -597,6 +655,10 @@ impl ChapterStorage {
             temporary
                 .persist(&file_for_write)
                 .map_err(|err| err.error)?;
+            poster_index_generation.fetch_add(1, Ordering::AcqRel);
+            *poster_index_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             Ok(())
         })
         .await
@@ -698,31 +760,27 @@ impl ChapterStorage {
     }
 
     pub fn get_stored_chapter(&self, id: &ChapterId, use_ram: bool) -> Option<PathBuf> {
-        let new_path = self.path_for_chapter(id, false, use_ram);
-        if new_path.exists() {
-            return Some(new_path);
-        }
+        let downloads = self.downloads_folder();
+        let tmpfs = self.ram_enabled.then(|| self.tmpfs_path());
+        stored_chapter_candidates(&downloads, tmpfs.as_deref(), id, use_ram)
+            .find(|path| path.exists())
+    }
 
-        let new_path_novel = self.path_for_chapter(id, true, use_ram);
-        if new_path_novel.exists() {
-            return Some(new_path_novel);
+    /// Scans the chapter directories once so cached listings can resolve stored
+    /// chapters without per-chapter filesystem checks.
+    pub async fn stored_chapter_index(&self) -> StoredChapterIndex {
+        let downloads = self.downloads_folder();
+        let tmpfs = self.ram_enabled.then(|| self.tmpfs_path());
+        let mut files = HashSet::new();
+        for dir in std::iter::once(&downloads).chain(tmpfs.iter()) {
+            for name in read_directory_file_names(dir).await {
+                files.insert(dir.join(name));
+            }
         }
-
-        if use_ram {
-            return None;
-        }
-
-        // Backwards compatibility: check the old path format
-        let old_path = self.path_for_chapter_legacy(id, false);
-        if old_path.exists() {
-            return Some(old_path);
-        }
-
-        let old_path_novel = self.path_for_chapter_legacy(id, true);
-        if old_path_novel.exists() {
-            Some(old_path_novel)
-        } else {
-            None
+        StoredChapterIndex {
+            downloads,
+            tmpfs,
+            files,
         }
     }
 
@@ -831,6 +889,7 @@ impl ChapterStorage {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
 
+        self.invalidate_poster_index();
         self.refresh_storage_size();
 
         self.ram_enabled = false;
@@ -903,6 +962,8 @@ impl ChapterStorage {
             .downloads_folder_path
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
+
+        self.invalidate_poster_index();
 
         // Update the shared counter in place: replacing the Arc would leave
         // running jobs counting into an orphaned one.
@@ -1049,18 +1110,16 @@ impl ChapterStorage {
 
     // DEPRECATED: This function provides backwards compatibility for the old chapter path format.
     // We should remove it after some versions (enough time for users to have already migrated :eyes:)
-    fn path_for_chapter_legacy(&self, chapter_id: &ChapterId, is_novel: bool) -> PathBuf {
-        let output_filename = sanitize_filename::sanitize(format!(
+    fn legacy_chapter_file_name(chapter_id: &ChapterId, is_novel: bool) -> String {
+        sanitize_filename::sanitize(format!(
             "{}-{}.{}",
             chapter_id.source_id().value(),
             chapter_id.value(),
             if is_novel { "epub" } else { "cbz" }
-        ));
-
-        self.downloads_folder().join(output_filename)
+        ))
     }
 
-    fn path_for_chapter(&self, chapter_id: &ChapterId, is_novel: bool, use_ram: bool) -> PathBuf {
+    fn chapter_file_name(chapter_id: &ChapterId, is_novel: bool) -> String {
         let mut hasher = Sha256::new();
         hasher.update(chapter_id.source_id().value().as_bytes());
         hasher.update(chapter_id.manga_id().value().as_bytes());
@@ -1070,13 +1129,16 @@ impl ChapterStorage {
         // Use URL-safe base64 encoding without padding for the filename
         let encoded_hash = general_purpose::URL_SAFE_NO_PAD.encode(hash_result);
 
-        let output_filename = format!("{}.{}", encoded_hash, if is_novel { "epub" } else { "cbz" });
+        format!("{}.{}", encoded_hash, if is_novel { "epub" } else { "cbz" })
+    }
 
-        if use_ram && self.ram_enabled {
-            self.tmpfs_path().join(output_filename)
+    fn path_for_chapter(&self, chapter_id: &ChapterId, is_novel: bool, use_ram: bool) -> PathBuf {
+        let dir = if use_ram && self.ram_enabled {
+            self.tmpfs_path()
         } else {
-            self.downloads_folder().join(output_filename)
-        }
+            self.downloads_folder()
+        };
+        dir.join(Self::chapter_file_name(chapter_id, is_novel))
     }
 }
 
@@ -1298,6 +1360,43 @@ mod tests {
             index.path_for(&MangaId::from_strings("source".into(), "other".into())),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn indexes_cache_posters_and_match_stored_precedence() {
+        let root = tempdir().unwrap();
+        let downloads = root.path().join("downloads");
+        let mut s =
+            ChapterStorage::new(downloads.clone(), Size::from_mebibytes(100.0), false).unwrap();
+        let id = ChapterId::from_strings("source".into(), "manga".into(), "chapter".into());
+        let legacy = downloads.join(ChapterStorage::legacy_chapter_file_name(&id, false));
+        fs::write(&legacy, b"x").unwrap();
+        let index = s.stored_chapter_index().await;
+        assert_eq!(index.path_for(&id, false), Some(legacy));
+        assert_eq!(index.path_for(&id, true), None);
+        let new_cbz = s.get_path_to_store_chapter(&id, false, false);
+        fs::write(&new_cbz, b"x").unwrap();
+        let index = s.stored_chapter_index().await;
+        assert_eq!(index.path_for(&id, false), Some(new_cbz));
+        fs::create_dir_all(s.tmpfs_path()).unwrap();
+        s.ram_enabled = true;
+        let ram = s.get_path_to_store_chapter(&id, false, true);
+        fs::write(&ram, b"x").unwrap();
+        let index = s.stored_chapter_index().await;
+        assert_eq!(index.path_for(&id, true), Some(ram));
+
+        let manga = MangaId::from_strings("source".into(), "manga".into());
+        assert!(s.poster_index().await.path_for(&manga).is_none());
+        let poster = s.path_for_poster(&manga);
+        fs::create_dir_all(poster.parent().unwrap()).unwrap();
+        fs::write(&poster, b"x").unwrap();
+        s.invalidate_poster_index();
+        let cached = s.poster_index().await;
+        assert_eq!(cached.path_for(&manga), Some(poster));
+        assert!(Arc::ptr_eq(&cached, &s.poster_index().await));
+        s.set_downloads_folder_path(root.path().join("other"))
+            .unwrap();
+        assert!(s.poster_index().await.path_for(&manga).is_none());
     }
 
     #[tokio::test]
