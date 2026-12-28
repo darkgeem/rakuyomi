@@ -121,7 +121,9 @@ async fn read_directory_file_names(dir: &Path) -> Option<HashSet<String>> {
         match entries.next_entry().await {
             Ok(Some(entry)) => {
                 if let Ok(name) = entry.file_name().into_string() {
-                    files.insert(name);
+                    if entry.path().exists() {
+                        files.insert(name);
+                    }
                 }
             }
             Ok(None) => return Some(files),
