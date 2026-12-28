@@ -117,25 +117,23 @@ async fn read_directory_file_names(dir: &Path) -> Option<HashSet<String>> {
             return None;
         }
     };
-    loop {
-        match entries.next_entry().await {
-            Ok(Some(entry)) => {
-                if let Ok(name) = entry.file_name().into_string() {
-                    if entry.path().exists() {
-                        files.insert(name);
-                    }
-                }
-            }
-            Ok(None) => return Some(files),
-            Err(err) => {
-                log::warn!(
-                    "failed to read directory index entry in {}: {err}",
-                    dir.display()
-                );
-                return None;
+    while let Some(entry) = match entries.next_entry().await {
+        Ok(entry) => entry,
+        Err(err) => {
+            log::warn!(
+                "failed to read directory index entry in {}: {err}",
+                dir.display()
+            );
+            return None;
+        }
+    } {
+        if let Ok(name) = entry.file_name().into_string() {
+            if tokio::fs::metadata(entry.path()).await.is_ok() {
+                files.insert(name);
             }
         }
     }
+    Some(files)
 }
 
 impl Clone for ChapterStorage {

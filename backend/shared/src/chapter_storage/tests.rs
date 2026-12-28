@@ -175,6 +175,19 @@ fn tall_poster_is_capped_to_thumbnail_height() {
     assert_eq!((w, h), (171, 512));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_index_skips_dangling_symlinks() {
+    let dir = tempdir().unwrap();
+    let live_target = dir.path().join("live-target");
+    fs::write(&live_target, b"x").unwrap();
+    std::os::unix::fs::symlink(&live_target, dir.path().join("live")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("dead")).unwrap();
+    let names = read_directory_file_names(dir.path()).await.unwrap();
+    assert!(names.contains("live-target") && names.contains("live"));
+    assert!(!names.contains("dead"));
+}
+
 #[tokio::test]
 async fn poster_index_finds_written_poster_by_id() {
     let storage = make_storage();
