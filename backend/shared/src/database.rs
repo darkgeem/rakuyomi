@@ -42,9 +42,15 @@ impl Clone for Database {
 }
 
 const BIND_LIMIT: usize = 32766;
-const RUNTIME_INDEXES: [&str; 2] = [
-    "CREATE INDEX IF NOT EXISTS idx_notifications_is_read_created_at ON notifications (is_read, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_last_check_update_next_ts_arima ON last_check_update (next_ts_arima, source_id, manga_id)",
+const RUNTIME_INDEXES: [(&str, &str); 2] = [
+    (
+        "idx_notifications_is_read_created_at",
+        "CREATE INDEX IF NOT EXISTS idx_notifications_is_read_created_at ON notifications (is_read, created_at DESC)",
+    ),
+    (
+        "idx_last_check_update_next_ts_arima",
+        "CREATE INDEX IF NOT EXISTS idx_last_check_update_next_ts_arima ON last_check_update (next_ts_arima, source_id, manga_id)",
+    ),
 ];
 
 /// The write that marks a sibling's chapters read when the origin has the same
@@ -152,12 +158,7 @@ impl Database {
 
     async fn migrate(pool: &Pool<Sqlite>) -> Result<()> {
         sqlx::migrate!().run(pool).await?;
-        for statement in RUNTIME_INDEXES {
-            let name = statement
-                .split(" idx_")
-                .nth(1)
-                .and_then(|rest| rest.split_whitespace().next())
-                .unwrap_or_default();
+        for (name, statement) in RUNTIME_INDEXES {
             const EXISTS: &str = "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1";
             if sqlx::query_scalar::<_, i64>(EXISTS)
                 .bind(name)
@@ -2707,6 +2708,22 @@ mod tests {
             .await
             .unwrap();
         (directory, database)
+    }
+
+    #[tokio::test]
+    async fn runtime_indexes_exist_after_open() {
+        let (_directory, database) = test_database().await;
+        let pool = database.pool.read().await;
+        for (name, _) in RUNTIME_INDEXES {
+            let found: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            )
+            .bind(name)
+            .fetch_optional(&*pool)
+            .await
+            .unwrap();
+            assert_eq!(found, Some(1), "missing index {name}");
+        }
     }
 
     fn manga_information(id: MangaId, name: &str) -> MangaInformation {
