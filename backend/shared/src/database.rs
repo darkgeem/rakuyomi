@@ -153,7 +153,20 @@ impl Database {
     async fn migrate(pool: &Pool<Sqlite>) -> Result<()> {
         sqlx::migrate!().run(pool).await?;
         for statement in RUNTIME_INDEXES {
-            sqlx::query(statement).execute(pool).await?;
+            let name = statement
+                .split(" idx_")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or_default();
+            const EXISTS: &str = "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1";
+            if sqlx::query_scalar::<_, i64>(EXISTS)
+                .bind(name)
+                .fetch_optional(pool)
+                .await?
+                .is_none()
+            {
+                sqlx::query(statement).execute(pool).await?;
+            }
         }
         Ok(())
     }

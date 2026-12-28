@@ -561,14 +561,16 @@ impl ChapterStorage {
             None
         };
 
+        let poster_dir = self.poster_dir();
+        let is_poster = file_path.starts_with(&poster_dir)
+            || std::fs::canonicalize(&poster_dir).is_ok_and(|dir| {
+                std::fs::canonicalize(&file_path).is_ok_and(|path| path.starts_with(dir))
+            });
+
         // Perform the deletion
         tokio::fs::remove_file(&file_path).await?;
 
-        let poster_dir = std::fs::canonicalize(self.poster_dir());
-        let canonical = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
-        if file_path.starts_with(self.poster_dir())
-            || poster_dir.is_ok_and(|dir| canonical.starts_with(dir))
-        {
+        if is_poster {
             self.invalidate_poster_index();
         }
 
@@ -611,17 +613,13 @@ impl ChapterStorage {
 
     /// Returns the cached poster directory snapshot, scanning it once when missing.
     pub async fn poster_index(&self) -> Arc<PosterIndex> {
-        self.poster_index_result().await.0
-    }
-
-    async fn poster_index_result(&self) -> (Arc<PosterIndex>, bool) {
         if let Some(index) = self
             .poster_index_cache
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
         {
-            return (index, true);
+            return index;
         }
         let generation = self.poster_index_generation.load(Ordering::Acquire);
         let dir = self.poster_dir();
@@ -630,15 +628,16 @@ impl ChapterStorage {
             None => (HashSet::new(), true),
         };
         let index = Arc::new(PosterIndex { dir, files, failed });
-        let mut cache = self
-            .poster_index_cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let valid = !failed && self.poster_index_generation.load(Ordering::Acquire) == generation;
-        if valid {
-            *cache = Some(Arc::clone(&index));
+        if !failed {
+            let mut cache = self
+                .poster_index_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.poster_index_generation.load(Ordering::Acquire) == generation {
+                *cache = Some(Arc::clone(&index));
+            }
         }
-        (index, valid)
+        index
     }
 
     pub async fn cached_poster<F, Fut>(

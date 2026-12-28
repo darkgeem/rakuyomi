@@ -16,7 +16,7 @@ use unicode_normalization::UnicodeNormalization;
 const CONCURRENT_SEARCH_REQUESTS: usize = 5;
 const CONCURRENT_POSTER_DOWNLOADS: usize = 4;
 const POSTER_DOWNLOAD_TIMEOUT_SECS: u64 = 10;
-const POSTER_PHASE_BUDGET_SECS: u64 = 15;
+const POSTER_PHASE_BUDGET_SECS: u64 = 40;
 
 type SourceResult = (
     SourceInformation,

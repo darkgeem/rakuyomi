@@ -1004,6 +1004,12 @@ async fn set_tracking_dates(
 static TRACKING_SYNC_STATE: LazyLock<StdMutex<HashMap<String, bool>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
+fn lock_sync_state() -> std::sync::MutexGuard<'static, HashMap<String, bool>> {
+    TRACKING_SYNC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn spawn_tracking_sync_after_local_update(
     database: Arc<shared::database::Database>,
     settings: Arc<Mutex<shared::settings::Settings>>,
@@ -1040,7 +1046,7 @@ where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let mut map = TRACKING_SYNC_STATE.lock().unwrap();
+    let mut map = lock_sync_state();
     if map.insert(key.clone(), true).is_some() {
         return;
     }
@@ -1051,12 +1057,9 @@ where
         let mut cleanup = cleanup;
         loop {
             tokio::time::sleep(debounce).await;
-            TRACKING_SYNC_STATE
-                .lock()
-                .unwrap()
-                .insert(cleanup.key.clone(), false);
+            lock_sync_state().insert(cleanup.key.clone(), false);
             run().await;
-            let mut map = TRACKING_SYNC_STATE.lock().unwrap();
+            let mut map = lock_sync_state();
             if !map.remove(&cleanup.key).unwrap_or(false) {
                 cleanup.armed = false;
                 return;
@@ -1074,9 +1077,7 @@ struct Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         if self.armed {
-            if let Ok(mut map) = TRACKING_SYNC_STATE.lock() {
-                map.remove(&self.key);
-            }
+            lock_sync_state().remove(&self.key);
         }
     }
 }
@@ -1145,7 +1146,7 @@ async fn tracking_sync_worker_coalesces_and_reruns_sequentially() {
     use tokio::sync::mpsc;
 
     let key = "test:coalesce".to_string();
-    TRACKING_SYNC_STATE.lock().unwrap().remove(&key);
+    lock_sync_state().remove(&key);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut runs = 0;
     let run = move || {
@@ -1168,5 +1169,5 @@ async fn tracking_sync_worker_coalesces_and_reruns_sequentially() {
     assert!(rx.try_recv().is_err());
     assert_eq!(rx.recv().await, Some(2));
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(TRACKING_SYNC_STATE.lock().unwrap().is_empty() && rx.try_recv().is_err());
+    assert!(lock_sync_state().is_empty() && rx.try_recv().is_err());
 }
