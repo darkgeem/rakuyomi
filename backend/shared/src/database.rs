@@ -204,7 +204,7 @@ impl Database {
                 .await?;
             if let Err(e) = Self::migrate(&new_pool).await {
                 new_pool.close().await;
-                return Err(e.into());
+                return Err(e);
             }
 
             Ok::<_, anyhow::Error>(new_pool)
